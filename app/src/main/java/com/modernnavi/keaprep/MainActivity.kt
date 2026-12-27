@@ -9,6 +9,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -30,15 +31,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Quiz
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -46,6 +54,8 @@ import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -662,6 +672,10 @@ private fun KeaPrepApp(context: Context, onRequestNotifications: () -> Unit) {
                     onFetchMore = { topic, subject -> fetchTopicEnrichment(topic, subject) },
                     onGetMoreDetails = { topic, query -> openInternetDetails(topic.id, topic.title, query) },
                     onListenTopic = ::playTopic,
+                    onFontScaleChange = { scale ->
+                        store.setFontScale(scale)
+                        stateTick += 1
+                    },
                 )
 
                 MainTab.PRACTICE -> PracticeScreen(
@@ -1117,21 +1131,29 @@ private fun StudyScreen(
     onFetchMore: (StudyTopic, StudySubject) -> Unit,
     onGetMoreDetails: (StudyTopic, String) -> Unit,
     onListenTopic: (StudyTopic) -> Unit,
+    onFontScaleChange: (Float) -> Unit,
 ) {
     val currentSubject = pack.subjects.firstOrNull { it.id == selectedSubjectId }
     val currentTopic = pack.subjects.flatMap { it.topics }.firstOrNull { it.id == selectedTopicId }
     val owner = pack.subjects.firstOrNull { subject -> subject.topics.any { it.id == selectedTopicId } }
 
     if (currentTopic != null && owner != null) {
+        val topicIndex = owner.topics.indexOfFirst { it.id == currentTopic.id }
+        val prevTopic = if (topicIndex > 0) owner.topics[topicIndex - 1] else null
+        val nextTopic = if (topicIndex in 0 until owner.topics.lastIndex) owner.topics[topicIndex + 1] else null
         TopicReader(
             modifier = modifier,
             subject = owner,
             topic = currentTopic,
+            prevTopic = prevTopic,
+            nextTopic = nextTopic,
             completed = currentTopic.id in completed,
             bookmarked = currentTopic.id in bookmarks,
             fontScale = fontScale,
             language = language,
             onBack = onBack,
+            onOpenTopic = onOpenTopic,
+            onFontScaleChange = onFontScaleChange,
             onToggleComplete = { onToggleComplete(currentTopic.id, it) },
             onToggleBookmark = { onToggleBookmark(currentTopic.id, it) },
             onAskGemini = { prompt -> onAskGemini(currentTopic, prompt) },
@@ -1297,11 +1319,15 @@ private fun TopicReader(
     modifier: Modifier,
     subject: StudySubject,
     topic: StudyTopic,
+    prevTopic: StudyTopic?,
+    nextTopic: StudyTopic?,
     completed: Boolean,
     bookmarked: Boolean,
     fontScale: Float,
     language: UiLanguage,
     onBack: () -> Unit,
+    onOpenTopic: (String) -> Unit,
+    onFontScaleChange: (Float) -> Unit,
     onToggleComplete: (Boolean) -> Unit,
     onToggleBookmark: (Boolean) -> Unit,
     onAskGemini: (String) -> Unit,
@@ -1312,158 +1338,377 @@ private fun TopicReader(
     onGetMoreDetails: (String) -> Unit,
     onListen: () -> Unit,
 ) {
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var showStudyAid by rememberSaveable(topic.id) { mutableStateOf(false) }
+    var showLiveContext by rememberSaveable(topic.id) { mutableStateOf(false) }
+    var showVerifyDetails by rememberSaveable(topic.id) { mutableStateOf(false) }
+    var contentContainerY by remember(topic.id) { mutableStateOf(0f) }
+    val sectionOffsets = remember(topic.id) { mutableMapOf<Int, Float>() }
+
+    val isRapidRevision = subject.id == "supplement-rapid-revision"
+    val isSolvedMaths = subject.id == "supplement-solved-maths"
+    val blocks = remember(topic.id, topic.content, isRapidRevision, isSolvedMaths) {
+        parseMaterialBlocks(topic.content, isRapidRevision = isRapidRevision, isSolvedMaths = isSolvedMaths)
+    }
+    val sectionHeaders = remember(blocks) { extractSectionHeaders(blocks) }
+    val readProgress = if (scrollState.maxValue > 0) (scrollState.value.toFloat() / scrollState.maxValue).coerceIn(0f, 1f) else 0f
+
     LaunchedEffect(topic.id) {
+        scrollState.scrollTo(0)
         if (extra == null && !isEnriching) onFetchMore()
     }
+
     Scaffold(
         modifier = modifier,
         topBar = {
-            CenterAlignedTopAppBar(
-                title = { Text(subject.code, fontWeight = FontWeight.Bold) },
-                navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
-                actions = {
-                    IconButton(onClick = { onToggleBookmark(!bookmarked) }) {
-                        Icon(Icons.Outlined.Bookmark, if (bookmarked) "Remove bookmark" else "Bookmark", tint = if (bookmarked) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                },
-            )
+            Column {
+                CenterAlignedTopAppBar(
+                    title = {
+                        Text(
+                            text = if (topic.chapterNumber.all { it.isDigit() }) "Chapter ${topic.chapterNumber}" else subject.code,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.Outlined.ArrowBack, contentDescription = "Back")
+                        }
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = { onFontScaleChange((fontScale - 0.1f).coerceAtLeast(0.85f)) },
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                        ) {
+                            Text("A−", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        TextButton(
+                            onClick = { onFontScaleChange((fontScale + 0.1f).coerceAtMost(1.45f)) },
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                        ) {
+                            Text("A+", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(onClick = { onToggleBookmark(!bookmarked) }) {
+                            Icon(
+                                Icons.Outlined.Bookmark,
+                                if (bookmarked) "Remove bookmark" else "Bookmark",
+                                tint = if (bookmarked) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                )
+                LinearProgressIndicator(
+                    progress = { readProgress },
+                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                )
+            }
         },
     ) { inner ->
         Column(
-            modifier = Modifier.fillMaxSize().padding(inner).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(inner)
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(subject.title.uppercase(), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 11.sp, letterSpacing = .7.sp)
-            Text(topic.title, fontSize = (24 * fontScale).sp, fontWeight = FontWeight.ExtraBold, lineHeight = (31 * fontScale).sp)
-            Text("${topic.minutes} minute detailed reading · ${if (topic.chapterNumber.all { it.isDigit() }) "Chapter ${topic.chapterNumber}" else topic.chapterNumber} · Offline master-book asset", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Compact chapter header
+            Text(
+                text = subject.title.uppercase(),
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.5.sp,
+                letterSpacing = 0.7.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = topic.title,
+                fontSize = (22f * fontScale).sp,
+                fontWeight = FontWeight.ExtraBold,
+                lineHeight = (29f * fontScale).sp,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(6.dp),
+                ) {
                     Text(
-                        bilingual(language, "Bilingual study support", "ದ್ವಿಭಾಷಾ ಅಧ್ಯಯನ ಸಹಾಯ"),
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        text = "${topic.minutes} min read",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Text(
-                        bilingual(
-                            language,
-                            "Notes stay in their supplied language so names, dates and numbers remain exact. Use Ask Gemini for a cited Kannada or English explanation when a secure backend is configured.",
-                            "ಹೆಸರು, ದಿನಾಂಕ ಮತ್ತು ಸಂಖ್ಯೆ ನಿಖರವಾಗಿರಲು ಟಿಪ್ಪಣಿಗಳು ನೀಡಲಾದ ಭಾಷೆಯಲ್ಲೇ ಇವೆ. ಸುರಕ್ಷಿತ ಬ್ಯಾಕೆಂಡ್ ಸಿದ್ಧವಾದಾಗ ಉಲ್ಲೇಖಗಳಿರುವ ಕನ್ನಡ ಅಥವಾ ಇಂಗ್ಲಿಷ್ ವಿವರಣೆಗೆ Ask Gemini ಬಳಸಿ.",
-                        ),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                }
+                if (sectionHeaders.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = "${sectionHeaders.size} sections",
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (completed) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = "✓ Completed",
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+                if (topic.verify) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.clickable { showVerifyDetails = !showVerifyDetails },
+                    ) {
+                        Text(
+                            text = "VERIFY ▾",
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
+                }
+            }
+
+            // Compact inline action bar — keeps tools 1 tap away without blocking the lesson
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = onListen,
+                        label = { Text("Listen", fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Outlined.VolumeUp, null, modifier = Modifier.size(16.dp)) },
                     )
-                    OutlinedButton(
+                }
+                item {
+                    FilterChip(
+                        selected = showStudyAid,
+                        onClick = { showStudyAid = !showStudyAid },
+                        label = { Text("Study aid", fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Outlined.MenuBook, null, modifier = Modifier.size(16.dp)) },
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = { onGetMoreDetails(topic.title) },
+                        label = { Text("Internet details", fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Outlined.Public, null, modifier = Modifier.size(16.dp)) },
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = showLiveContext,
+                        onClick = { showLiveContext = !showLiveContext },
+                        label = { Text(if (extra != null) "Notes (${extra.bullets.size})" else "References", fontSize = 12.sp) },
+                        trailingIcon = {
+                            Icon(
+                                if (showLiveContext) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
                         onClick = {
                             val target = if (language == UiLanguage.KANNADA) "English" else "Kannada"
                             onAskGemini("Explain ${topic.title} in simple $target using only this topic's supplied notes. Keep dates, names and numbers exact; identify facts that need verification.")
                         },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(bilingual(language, "Ask Gemini about this topic", "ಈ ವಿಷಯದ ಬಗ್ಗೆ ಜೆಮಿನಿಗೆ ಕೇಳಿ")) }
+                        label = { Text(bilingual(language, "Ask Gemini", "ಜೆಮಿನಿ"), fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Outlined.SmartToy, null, modifier = Modifier.size(16.dp)) },
+                    )
                 }
             }
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-                Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text("Live knowledge sync · public references", fontWeight = FontWeight.Bold)
-                    Text("Wikipedia/Wikidata context is cached on this device for offline reading. It is extra reference material, not official KEA content; verify changing facts.", fontSize = 12.sp)
-                    if (extra != null) {
-                        extra.bullets.forEach { fact -> Text(fact, fontSize = 12.sp, lineHeight = 18.sp) }
-                        if (extra.sources.isNotEmpty()) Text("Sources: ${extra.sources.joinToString(" · ")}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        Text(if (isEnriching) "Fetching and saving extra reference facts…" else "No saved extra facts yet. Tap below when online.", fontSize = 12.sp)
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onFetchMore, enabled = !isEnriching, modifier = Modifier.weight(1f)) {
-                            Text(if (isEnriching) "Loading…" else "Refresh saved facts")
-                        }
-                        OutlinedButton(onClick = onListen, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Outlined.VolumeUp, null)
-                            Spacer(Modifier.width(5.dp))
-                            Text("Listen")
-                        }
-                    }
-                    Button(onClick = { onGetMoreDetails(topic.title) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Get More Details from Internet")
-                    }
-                }
-            }
-            if (subject.id == "topic-09") {
+
+            // Expandable VERIFY notice
+            AnimatedVisibility(visible = topic.verify && showVerifyDetails) {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
-                    Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Text("Live current-affairs cache · VERIFY", fontWeight = FontWeight.Bold)
-                        if (liveFeed?.items.isNullOrEmpty()) {
-                            Text("No live headlines are cached yet. The app will sync the public GitHub feed automatically when online; the complete bundled 2024–26 source chapters remain available below.", fontSize = 12.sp)
-                        } else {
-                            liveFeed!!.items.take(12).forEach { item ->
-                                Text("• ${item.title}\n${item.sourceName}${if (item.publishedAt.isBlank()) "" else " · ${item.publishedAt}"}", fontSize = 12.sp, lineHeight = 18.sp)
-                            }
-                            Text("Every live headline is source-linked and must be checked against its official/current page before final revision.", fontSize = 11.sp)
-                        }
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("VERIFY · Changing or current information", fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.onTertiaryContainer, fontSize = 11.sp)
+                        Text(
+                            "This topic includes facts marked (verify) or changing information. Confirm these with an official/current source before final revision.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
                     }
                 }
             }
-            if (topic.verify) {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
-                    Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("VERIFY", fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.onTertiaryContainer, fontSize = 11.sp)
-                        Spacer(Modifier.width(10.dp))
-                        Text("This topic includes facts marked (verify) or changing information. Confirm these with an official/current source before final revision.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onTertiaryContainer)
-                    }
-                }
-            }
-            if (topic.description.isNotBlank()) Text(topic.description, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = (14 * fontScale).sp)
-            Text("Source lines ${topic.sourceLineStart}–${topic.sourceLineEnd} · ${subject.folder}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
-            if (topic.learningAid.sourceHeadings.isNotEmpty() || topic.learningAid.quickReview.isNotEmpty()) {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Study aid · source-derived", fontWeight = FontWeight.Bold)
-                        Text("These reading prompts are mechanically extracted from this chapter's own headings and bullet points. They add structure but do not replace the full source chapter.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            // Expandable Study Aid drawer
+            AnimatedVisibility(visible = showStudyAid) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Study aid · source-derived", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            bilingual(
+                                language,
+                                "Extracted mechanically from this chapter's headings and bullets. Notes stay in their supplied language so names, dates and numbers remain exact.",
+                                "ಹೆಸರು, ದಿನಾಂಕ ಮತ್ತು ಸಂಖ್ಯೆ ನಿಖರವಾಗಿರಲು ಟಿಪ್ಪಣಿಗಳು ನೀಡಲಾದ ಭಾಷೆಯಲ್ಲೇ ಇವೆ. ಇವು ಈ ಅಧ್ಯಾಯದ ಶೀರ್ಷಿಕೆ ಮತ್ತು ಮುಖ್ಯಾಂಶಗಳಿಂದ ತೆಗೆದ ಮರುಪಠಣ ಸಹಾಯಕ.",
+                            ),
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         if (topic.learningAid.sourceHeadings.isNotEmpty()) {
-                            Text("Source sections", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            Text(topic.learningAid.sourceHeadings.joinToString("  •  "), fontSize = 12.sp)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Text("Explore section online", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 topic.learningAid.sourceHeadings.take(8).forEach { heading ->
                                     AssistChip(
                                         onClick = { onGetMoreDetails(heading) },
-                                        label = { Text("Deep dive: $heading", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        label = { Text("Deep dive: $heading", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp) },
                                     )
                                 }
                             }
                         }
                         if (topic.learningAid.quickReview.isNotEmpty()) {
                             Text("Quick recall cues", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            topic.learningAid.quickReview.forEach { cue -> Text("• $cue", fontSize = 12.sp, lineHeight = 18.sp) }
+                            topic.learningAid.quickReview.forEach { cue ->
+                                Text("• $cue", fontSize = 12.sp, lineHeight = 18.sp)
+                            }
                         }
                         if (topic.learningAid.recallPrompts.isNotEmpty()) {
                             Text("Recall prompts", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            topic.learningAid.recallPrompts.forEach { prompt -> Text("• $prompt", fontSize = 12.sp) }
+                            topic.learningAid.recallPrompts.forEach { prompt ->
+                                Text("• $prompt", fontSize = 12.sp)
+                            }
                         }
-                    }
-                }
-            }
-            HorizontalDivider()
-            SelectionContainer {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    topic.content.split("\n\n").filter { it.isNotBlank() }.forEach { block ->
-                        val readerLine = block.trim()
-                        val isHeading = block.lines().size == 1 && (
-                            readerLine.startsWith("✦") || readerLine.startsWith("◆") || readerLine.startsWith("✿") ||
-                                readerLine.startsWith("❖") || readerLine.startsWith("★") || readerLine.startsWith("⚡") ||
-                                readerLine.startsWith("◉") || readerLine.startsWith("π") ||
-                                (readerLine.length < 70 && readerLine == readerLine.uppercase(Locale.getDefault()))
-                            )
                         Text(
-                            text = readerLine,
-                            fontSize = ((if (isHeading) 17f else 15f) * fontScale).sp,
-                            fontWeight = if (isHeading) FontWeight.Bold else FontWeight.Normal,
-                            lineHeight = (23f * fontScale).sp,
+                            "Source lines ${topic.sourceLineStart}–${topic.sourceLineEnd} · ${subject.folder}",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 10.5.sp,
                         )
                     }
                 }
             }
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Active recall", fontWeight = FontWeight.Bold)
-                    Text("Close the screen and state five facts, one comparison and one possible exam question from this topic. Then mark it done.", fontSize = 13.sp)
+
+            // Expandable Live References & Current-Affairs Cache
+            AnimatedVisibility(visible = showLiveContext) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Text("Live knowledge sync · public references", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Wikipedia/Wikidata context is cached on this device for offline reading. Verify changing facts against official sources.", fontSize = 11.5.sp)
+                            if (extra != null) {
+                                extra.bullets.forEach { fact -> Text("• $fact", fontSize = 12.sp, lineHeight = 18.sp) }
+                                if (extra.sources.isNotEmpty()) {
+                                    Text("Sources: ${extra.sources.joinToString(" · ")}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            } else {
+                                Text(if (isEnriching) "Fetching and saving extra reference facts…" else "No saved extra facts yet. Tap refresh when online.", fontSize = 12.sp)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = onFetchMore, enabled = !isEnriching, modifier = Modifier.weight(1f)) {
+                                    Text(if (isEnriching) "Loading…" else "Refresh saved facts", fontSize = 12.sp)
+                                }
+                                Button(onClick = { onGetMoreDetails(topic.title) }, modifier = Modifier.weight(1f)) {
+                                    Text("Get More Details from Internet", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                    if (subject.id == "topic-09") {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Live current-affairs cache · VERIFY", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                if (liveFeed?.items.isNullOrEmpty()) {
+                                    Text("No live headlines are cached yet. The complete bundled source chapters remain available below.", fontSize = 12.sp)
+                                } else {
+                                    liveFeed!!.items.take(12).forEach { item ->
+                                        Text("• ${item.title}\n${item.sourceName}${if (item.publishedAt.isBlank()) "" else " · ${item.publishedAt}"}", fontSize = 12.sp, lineHeight = 18.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Quick jump section chips (for multi-section chapters)
+            if (sectionHeaders.size >= 2) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(sectionHeaders, key = { it.index }) { header ->
+                        AssistChip(
+                            onClick = {
+                                val targetY = (contentContainerY + (sectionOffsets[header.index] ?: 0f) - 16f).toInt().coerceAtLeast(0)
+                                scope.launch { scrollState.animateScrollTo(targetY) }
+                            },
+                            label = {
+                                Text(
+                                    text = "${header.marker} ${header.title}",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 11.5.sp,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            // Structured, scannable study material body
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { coords -> contentContainerY = coords.positionInParent().y },
+            ) {
+                StructuredMaterialBody(
+                    blocks = blocks,
+                    fontScale = fontScale,
+                    topicId = topic.id,
+                    onSectionPositioned = { index, y -> sectionOffsets[index] = y },
+                )
+            }
+
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            // Active recall & completion
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text("Active recall check", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        "Close your notes and recall 5 key facts, 1 comparison, and 1 likely exam question from this chapter before moving on.",
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                    )
                 }
             }
             Button(onClick = { onToggleComplete(!completed) }, modifier = Modifier.fillMaxWidth()) {
@@ -1471,7 +1716,45 @@ private fun TopicReader(
                 Spacer(Modifier.width(8.dp))
                 Text(if (completed) "Mark as needs revision" else "Mark topic complete")
             }
-            Spacer(Modifier.height(18.dp))
+
+            // Previous / Next chapter navigation
+            if (prevTopic != null || nextTopic != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (prevTopic != null) {
+                        OutlinedButton(
+                            onClick = { onOpenTopic(prevTopic.id) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Outlined.ArrowBack, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Prev · ${prevTopic.chapterNumber}", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
+                        }
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (nextTopic != null) {
+                        OutlinedButton(
+                            onClick = { onOpenTopic(nextTopic.id) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Next · ${nextTopic.chapterNumber}", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
+                            Spacer(Modifier.width(5.dp))
+                            Icon(Icons.Outlined.ArrowForward, null, modifier = Modifier.size(16.dp))
+                        }
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            Text(
+                text = "Source lines ${topic.sourceLineStart}–${topic.sourceLineEnd} · ${subject.folder}",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 10.5.sp,
+            )
+            Spacer(Modifier.height(14.dp))
         }
     }
 }
